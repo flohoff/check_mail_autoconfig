@@ -1,0 +1,160 @@
+#!/usr/bin/perl
+# Icinga/Nagios check: mail client autoconfiguration for a domain.
+use strict;
+use warnings;
+use Getopt::Long qw(:config no_ignore_case bundling);
+use Net::DNS;
+use LWP::UserAgent;
+use XML::LibXML;
+
+my @SRV = qw(imap imaps pop3 pop3s submission submissions);
+my @HTTP = qw(autoconfig wellknown autodiscover);
+my %KNOWN = map { $_ => 1 } @HTTP, (map { "srv-$_" } @SRV), 'srv-autodiscover';
+my @EXIT = qw(OK WARNING CRITICAL UNKNOWN);
+
+my ($domain, @require, @want, $ns, $timeout, $help, $verbose);
+$timeout = 10;
+GetOptions(
+    'd|domain=s'     => \$domain,
+    'r|require=s'    => \@require,
+    'w|want=s'       => \@want,
+    'n|nameserver=s' => \$ns,
+    't|timeout=i'    => \$timeout,
+    'v|verbose'      => \$verbose,
+    'h|help'         => \$help,
+) or usage(3);
+usage(0) if $help;
+usage(3) unless $domain;
+
+sub usage {
+    my $rc = shift;
+    print <<'EOT';
+Usage: check_mail_autoconfig -d DOMAIN [-r LIST] [-w LIST] [-n NS] [-t SEC] [-v]
+  -r  items that must exist (CRITICAL if missing/invalid), comma separated
+  -w  items that should exist (WARNING if missing/invalid), comma separated
+Items:
+  autoconfig        https://autoconfig.DOMAIN/mail/config-v1.1.xml
+  wellknown         https://DOMAIN/.well-known/autoconfig/mail/config-v1.1.xml
+  autodiscover      https://autodiscover.DOMAIN/autodiscover/autodiscover.xml
+  srv-imap srv-imaps srv-pop3 srv-pop3s srv-submission srv-submissions
+  srv-autodiscover  _autodiscover._tcp SRV
+  srv-all           all RFC 6186 SRV items above (not srv-autodiscover)
+  all               every item
+EOT
+    exit $rc;
+}
+
+sub expand {
+    my @out;
+    for my $i (map { split /,/ } @_) {
+        $i = lc $i;
+        $i =~ s/^\s+|\s+$//g;
+        if    ($i eq 'all')     { push @out, @HTTP, (map {"srv-$_"} @SRV), 'srv-autodiscover' }
+        elsif ($i eq 'srv-all') { push @out, map {"srv-$_"} @SRV }
+        elsif ($KNOWN{$i})      { push @out, $i }
+        else { print "UNKNOWN - unknown item '$i'\n"; exit 3 }
+    }
+    return @out;
+}
+
+my %level;    # item => 2 (require) or 1 (want)
+$level{$_} = 1 for expand(@want);
+$level{$_} = 2 for expand(@require);
+unless (%level) {
+    print "UNKNOWN - nothing to check, use -r and/or -w\n";
+    exit 3;
+}
+
+my $res = Net::DNS::Resolver->new(udp_timeout => $timeout, tcp_timeout => $timeout);
+$res->nameservers($ns) if $ns;
+my $ua = LWP::UserAgent->new(
+    timeout  => $timeout,
+    agent    => 'check_mail_autoconfig',
+    ssl_opts => { verify_hostname => 1 },
+);
+
+# each check returns (status, message); status: ok|warn|fail
+sub check_xml {
+    my ($url) = @_;
+    my $r = $ua->get($url);
+    my $http = 0;
+    if (!$r->is_success && $url =~ m{^https://}) {
+        my $err = $r->status_line;
+        (my $u = $url) =~ s/^https/http/;
+        my $r2 = $ua->get($u);
+        return ('fail', "$url: $err") unless $r2->is_success;
+        $r = $r2;
+        $http = 1;
+    }
+    return ('fail', "$url: " . $r->status_line) unless $r->is_success;
+    my $dom = eval { XML::LibXML->load_xml(string => $r->decoded_content, no_network => 1) };
+    return ('fail', "$url: invalid XML") unless $dom;
+    my $root = $dom->documentElement;
+    return ('fail', "$url: no clientConfig") unless $root->nodeName eq 'clientConfig';
+    my @in  = $dom->findnodes('//emailProvider/incomingServer');
+    my @out = $dom->findnodes('//emailProvider/outgoingServer');
+    return ('fail', "$url: no incomingServer") unless @in;
+    return ('fail', "$url: no outgoingServer") unless @out;
+    my @dom = map { $_->textContent } $dom->findnodes('//emailProvider/domain');
+    my $d = lc $domain;
+    return ('warn', "$url: domain not listed in emailProvider")
+      if @dom && !grep { lc($_) eq $d || $_ eq '*' } @dom;
+    return ('warn', "served over plain http only") if $http;
+    return ('ok', sprintf('%d in/%d out', scalar @in, scalar @out));
+}
+
+sub check_autodiscover {
+    my $url = "https://autodiscover.$domain/autodiscover/autodiscover.xml";
+    my $r = $ua->get($url);
+    my $c = $r->code;
+    return ('ok', "HTTP $c") if $c =~ /^(200|401|403|405)$/;
+    return ('fail', "$url: " . $r->status_line);
+}
+
+sub check_srv {
+    my ($name) = @_;
+    my $q = $res->query("_$name._tcp.$domain", 'SRV');
+    return ('fail', 'no SRV record') unless $q;
+    my @rr = grep { $_->type eq 'SRV' } $q->answer;
+    return ('fail', 'no SRV record') unless @rr;
+    # a lone "." target means service explicitly not offered (RFC 2782)
+    my @use = grep { $_->target ne '' && $_->target ne '.' } @rr;
+    return ('fail', 'SRV target "." (service unavailable)') unless @use;
+    my @bad;
+    for my $rr (@use) {
+        my $t = $rr->target;
+        my $a = $res->query($t, 'A') || $res->query($t, 'AAAA');
+        push @bad, $t unless $a && grep { $_->type =~ /^(A|AAAA|CNAME)$/ } $a->answer;
+    }
+    return ('fail', 'target unresolvable: ' . join(',', @bad)) if @bad;
+    return ('ok', join(',', map { $_->target . ':' . $_->port } @use));
+}
+
+my %run = (
+    autoconfig   => sub { check_xml("https://autoconfig.$domain/mail/config-v1.1.xml") },
+    wellknown    => sub { check_xml("https://$domain/.well-known/autoconfig/mail/config-v1.1.xml") },
+    autodiscover => \&check_autodiscover,
+    'srv-autodiscover' => sub { check_srv('autodiscover') },
+);
+$run{"srv-$_"} = do { my $n = $_; sub { check_srv($n) } } for @SRV;
+
+my ($worst, $nok, @bad, @good) = (0, 0);
+for my $item (sort keys %level) {
+    my ($st, $msg) = $run{$item}->();
+    if ($st eq 'ok') {
+        $nok++;
+        push @good, "$item ($msg)";
+        next;
+    }
+    # warn status on a required item stays WARNING; fail follows requested level
+    my $lvl = $st eq 'warn' ? 1 : $level{$item};
+    $worst = $lvl if $lvl > $worst;
+    push @bad, "$item: $msg";
+}
+
+my $total = keys %level;
+my $line = "$EXIT[$worst] - $domain: $nok/$total mail autoconfig checks ok";
+$line .= ' - ' . join('; ', @bad) if @bad;
+print "$line|ok=$nok;;;0;$total\n";
+print join("\n", map {"OK: $_"} @good), "\n" if $verbose && @good;
+exit $worst;
